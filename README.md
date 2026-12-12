@@ -1,258 +1,334 @@
-# Amazon S3 Resumable Transfer V2  (Amazon S3 断点续传传输 V2)
+# Amazon S3 Resumable Transfer V2（Amazon S3 断点续传传输 V2）
 
 English README: [README.en.md](README.en.md)
 
-多线程断点续传，适合批量的大文件S3上传/下载本地/跨对象存储迁移，支持Amazon S3, Ali OSS, Tencent COS, Google GCS, HuaweiCloud 等兼容S3 API的对象存储
-本 Version 2 在同一个应用通过配置即可用做各种场景：单机的上传，单机的下载，部署为集群版的扫描源文件，或作为集群版的分布式传输工作节点；用Golang做了重构，提高性能；支持了一系列扩展功能：排除列表、源no-sign-request、源request-payer、目的storage-class、目的ACL、传输 Metadata 等。
+`s3trans` 是一个多线程、支持断点续传的对象存储传输工具，适合批量大文件的上传、下载和跨对象存储迁移。支持 Amazon S3、阿里云 OSS、腾讯云 COS、Google GCS、华为云 OBS 等兼容 S3 API 的对象存储。
 
-![img](./img/arch-cn1.png)
-![img](./img/arch-cn2.png)
+V2 用 Golang 重写，同一个程序通过参数切换不同场景：
 
-## 功能  
+- 单机上传、单机下载、S3 到 S3 传输
+- 集群模式下的扫描节点（对比源和目的，把任务发到 SQS）
+- 集群模式下的传输节点（从 SQS 取任务并传输）
 
-* 多线程并发传输到多种对象存储，断点续传，自动重传。多文件任务并发，充分利用带宽。优化的流控机制。在一次集群测试中(10台m5.large)，迁移1.2TB数据从 us-east-1 到 cn-northwest-1 只用1小时。在另一个单机带宽的测试中，同 Region 的两个 S3 用 m6i.8xlarge EC2 传输 (num-workers 16)，跑出了单机持续 12Gbps 的传输速度。
+![架构图 1](./img/arch-cn1.png)
+![架构图 2](./img/arch-cn2.png)
 
-* 支持的源和目的地：本地目录或单个文件, Amazon S3, Ali OSS, Tencent COS, Google GCS 等对象存储。无需区分工作模式，指定好源和目的URL或本地路径即可自动识别并开始传输。可以是单个文件或对象，或整个目录，或S3桶/前缀等URL。
+## 目录
 
-* 传输数据只以单个分片的形式过中转节点的内存，不落盘到节点，节省时间且更安全。可支撑 0 Size 至 TB 级别 。  
+- [功能特性](#功能特性)
+- [快速开始](#快速开始)
+- [单机使用](#单机使用)
+- [集群模式](#集群模式)
+- [从 Presign URL 或 URL 列表下载](#从-presign-url-或-url-列表下载)
+- [参数说明](#参数说明)
+- [配置文件](#配置文件)
+- [附录：SQS 访问策略示例](#附录sqs-访问策略示例)
 
-* 支持设置目的地的各种对象存储级别，如：STANDARD|REDUCED_REDUNDANCY|STANDARD_IA|ONEZONE_IA|INTELLIGENT_TIERING|GLACIER|DEEP_ARCHIVE|OUTPOSTS|GLACIER_IR|SNOW
+## 功能特性
 
-* 支持指定目的S3的ACL: private|public-read|public-read-write|authenticated-read|aws-exec-read|bucket-owner-read|bucket-owner-full-control
+### 传输性能
 
-* 支持设置源对象存储是no-sign-request和request-payer
+- 多线程并发传输，多个文件并行，单个文件分片并行，充分利用带宽；内置流控。
+- 断点续传、失败自动重试。
+- 数据只以单个分片的形式经过中转节点的内存，不落盘，速度更快也更安全。支持 0 字节到 TB 级的单个文件。
+- 实测数据：
+  - 集群模式 10 台 m5.large，从 us-east-1 迁移 1.2 TB 到 cn-northwest-1，用时约 1 小时。
+  - 单机 m6i.8xlarge（`-n 16`），同 Region 两个 S3 桶之间持续传输约 12 Gbps。
+- 多线程并行 List：按 `/` 分隔的目录层级递归并发 List。3000 万对象的桶，普通 List（如 `aws s3 ls`）需要 90 分钟以上；16 vCPU、64 并发 List 只需 1 到 2 分钟。并行 List 用于 `-l` 时 List 目的桶，以及集群扫描节点 List 源和目的桶。
 
-* 支持源对象是 Presign URL 或 URL 列表（注意生成Presign URL的时候指定 Bucket 正确的 Region）
+### 源和目的
 
-* 支持获取源对象存储的 Metadata 也复制到目的对象存储。但要注意这个需要每个对象都Head去获取一次，会影响性能和增加对源S3的请求次数费用。
+- 源和目的可以是：本地目录或文件、Amazon S3、阿里云 OSS、腾讯云 COS、Google GCS 等 S3 兼容存储。
+- 无需指定工作模式，程序根据源和目的的 URL 或本地路径自动识别。可以是单个文件/对象、整个目录或桶/前缀。
+- 源可以是 Presign URL 或 URL 列表文件（生成 Presign URL 时请指定 Bucket 所在的正确 Region）。
+- 源存储支持 `no-sign-request`（匿名访问）和 `request-payer`（请求者付费）。
+- 目的 S3 支持设置存储级别（`--storage-class`）和 ACL（`--acl`）。
+- 可选把源对象的 Metadata 一并复制到目的（`--transfer-metadata`）。注意这需要对每个对象做一次 Head 请求，会降低速度并增加源端请求费用。
 
-* 自动对比源/目的桶的文件名和大小，不一致的才传输。默认是一边List，一边传输，即逐个获取目的对象信息对比一个就传输一个，这样使用体验是输入命令之后就立马启动传输（类似AWS CLI）；可选设置 -l 参数，为List目的对象列表之后再进行传输，因为List比逐个Head对比效率更高，也节省请求次数的费用。
+### 对比与任务控制
 
-* 本次 Version 2 支持了多线程并行 List ，对于对象数量很多的情况，可以更快完成List。例如3千万对象的桶，如果按正常 List（例如 aws s3 ls）要90分钟以上，而现在在使用64并发的情况(16vCPU)下缩减到只有 1 到 2 分钟。
+- 自动对比源和目的的对象名与大小，只传输不一致的部分。两种对比方式：
+  - 默认：边 List 源边逐个 Head 目的对象对比，输入命令后立即开始传输（类似 AWS CLI）。
+  - `-l`：先 List 目的桶再对比。List 比逐个 Head 效率更高，也更省请求费用，只是开始传输前要等 List 完成。**推荐使用。**
+- `-s`：不做对比，直接覆盖所有对象。
+- `--work-mode DRYRUN`：只对比源和目的，统计需要传输的对象数量和大小，不传输数据。
+- 排除列表：源 Key 或本地路径匹配排除列表前缀的不传输。
+- 可把扫描出的任务列表写入文件，可把已发送到 SQS 的消息日志写入文件。
+- 可设置断点续传阈值、分片大小、并发数、请求超时、最大重试次数、跳过确认直接执行等。
 
-* 支持把对比扫描出来的任务列表存入文件；支持把已发送到SQS的日志存入文件；支持设置排除列表，如果数据源Key或源本地路径符合排除列表的则不传输；支持DRYRUN模式，只比较源和目的桶，统计数量和Size，不传输数据；支持不做对比不检查目的对象，直接覆盖的模式。
+## 快速开始
 
-* 支持设置断点续传阈值；设置并行线程数；设置请求超时时间；设置最大重试次数；支持设置是否忽略确认命令，直接执行；
+### 1. 安装 Go 和 Git
 
-## 使用说明
-
-### 安装Go运行环境
-
-首次使用需要安装Golang运行环境，以Linux为例：
+以 Amazon Linux 为例：
 
 ```shell
 sudo yum install go git -y
 ```
 
-如果在中国区，可通过go代理来下载go依赖包，则多运行一句代理设置：
+在中国区可以设置 Go 代理加速下载依赖：
 
-```go
-go env -w GOPROXY=https://goproxy.cn,direct   
+```shell
+go env -w GOPROXY=https://goproxy.cn,direct
 ```
 
-### 下载和编译本项目的Go代码
+### 2. 下载并编译
 
 ```shell
 git clone https://github.com/aws-samples/amazon-s3-resumable-upload
 cd amazon-s3-resumable-upload
-go build .  # 下载依赖包并编译程序
+go build .   # 下载依赖并编译，生成可执行文件 s3trans
 ```
 
-可使用 ./s3trans -h 获取帮助信息
-
-### 使用  
-
-* 下载S3文件到本地：  
+### 3. 查看帮助
 
 ```shell
-./s3trans s3://bucket-name/prefix /local/path 
-# 以上是使用默认AWS profile in ~/.aws/credentials，如果是EC2且没有配置 profile 而是使用IAM Role，需指定一下 Region
+./s3trans -h
+```
+
+基本用法：
+
+```shell
+./s3trans FROM_URL TO_URL [OPTIONS]
+```
+
+- `FROM_URL`：数据源，例如 `/home/user/data` 或 `s3://bucket/prefix`
+- `TO_URL`：传输目标，例如 `/home/user/data` 或 `s3://bucket/prefix`
+
+## 单机使用
+
+### 凭证与 Region
+
+- 不指定 profile 时使用 `~/.aws/credentials` 中的 default profile。
+- 在 EC2 上使用 IAM Role（没有配置 profile）时，需要用 `--from-region` / `--to-region` 指定 Region。
+- 指定了 profile 但没有指定 Region 时，程序会自动查询 Bucket 所在的 Region。
+
+### 从 S3 下载到本地
+
+```shell
+# 使用 default profile
+./s3trans s3://bucket-name/prefix /local/path
+
+# 使用 EC2 IAM Role，需指定 Region
 ./s3trans s3://bucket-name/prefix /local/path --from-region=my_region
-# 如果要指定S3的profile则如下：
+
+# 指定 profile
 ./s3trans s3://bucket-name/prefix /local/path --from-profile=source_profile
 ```
 
-* 上传本地文件到S3：  
+### 从本地上传到 S3
 
 ```shell
+# 使用 default profile
 ./s3trans /local/path s3://bucket-name/prefix
-# 以上是使用默认AWS profile in ~/.aws/credentials，如果是EC2且没有配置 profile 而是使用IAM Role，需指定一下 Region
-./s3trans /local/path s3://bucket-name/prefix  --to-region=my_region
-# 如果要指定S3的profile则如下：
+
+# 使用 EC2 IAM Role，需指定 Region
+./s3trans /local/path s3://bucket-name/prefix --to-region=my_region
+
+# 指定 profile
 ./s3trans /local/path s3://bucket-name/prefix --to-profile=dest_profile
 ```
 
-* 从S3到S3，如不指定region，则程序会先自动查询Bucket的Region：  
+### S3 到 S3
 
 ```shell
-./s3trans s3://bucket-name/prefix s3://bucket-name/prefix --from-profile=source_profile --to-profile=dest_profile
-# 如果from-profile不填则获取默认的profile或使用EC2 IAM Role，需指定一下region
-./s3trans s3://bucket-name/prefix s3://bucket-name/prefix --from-region=my_region --to-profile=dest_profile
+./s3trans s3://bucket-name/prefix s3://bucket-name/prefix \
+    --from-profile=source_profile --to-profile=dest_profile
+
+# 源端使用 default profile 或 EC2 IAM Role，需指定源 Region
+./s3trans s3://bucket-name/prefix s3://bucket-name/prefix \
+    --from-region=my_region --to-profile=dest_profile
 ```
 
-* 对于非AWS的S3兼容存储，则需要指定endpoint
+### 非 AWS 的 S3 兼容存储
+
+需要通过 `--from-endpoint` / `--to-endpoint` 指定 Endpoint：
 
 ```shell
-./s3trans s3://bucket-gcs-test s3://bucket-virginia --from-profile=gcs_profile --to-profile=aws_profile --from-endpoint=https://storage.googleapis.com
-# 以上endpoint也可以用简称替换，即：--from-endpoint=google_gcs，还可以是其他简称：ali_oss, tencent_cos, azure_blob(TODO: azure)
+./s3trans s3://bucket-gcs-test s3://bucket-virginia \
+    --from-profile=gcs_profile --to-profile=aws_profile \
+    --from-endpoint=https://storage.googleapis.com
 ```
 
-* -l 指定先List再同步数据（节省请求次数费用，但会增加一次List的时间）
-* -n （n 即NumWorkers）指定并行List和并行传输线程数。最大并发对象数为n，每个对象最大并发为2n，List Bucket时最大并发为4n；推荐n <= vCPU numbe
-* -y 忽略确认命令，直接执行
+Endpoint 也可以使用以下简称（区分大小写）：
+
+| 简称 | 实际 Endpoint | 说明 |
+| --- | --- | --- |
+| `Google_GCS` | `https://storage.googleapis.com` | |
+| `Aliyun_OSS` | `https://oss-<region>.aliyuncs.com` | 必须同时指定 Region |
+| `Tencent_COS` | `https://cos.<region>.myqcloud.com` | 必须同时指定 Region |
+
+其他存储（如华为云 OBS）直接填写完整的 Endpoint URL。
+
+### 常用参数组合
+
+- `-l`：先 List 目的桶再对比传输，节省请求费用。
+- `-n`：并发数（NumWorkers），见 [参数说明](#参数说明)。
+- `-y`：跳过确认，直接执行。
+
+Windows 示例：
 
 ```shell
-./s3trans C:\Users\Administrator\Downloads\test\ s3://huangzb-virginia/win2/ --to-profile sin  -l -n 8 -y
+./s3trans C:\Users\Administrator\Downloads\test\ s3://my-bucket/win2/ --to-profile sin -l -n 8 -y
 ```
 
-* 支持设置排除列表 (--ignore-list-path) 如果数据源的S3 Key或源本地路径符合排除列表的则不传输
-例如，排除列表路径设置为 --ignore-list-path="./ignore-list.txt" 文件内容为：  
+### 先统计再传输（DRYRUN）
+
+```shell
+./s3trans s3://from_bucket/prefix s3://to_bucket/prefix \
+    --from-profile us --to-profile bjs \
+    --work-mode DRYRUN -l -n 8
+```
+
+### 排除列表
+
+用 `--ignore-list-path` 指定排除列表文件，源 S3 Key 或本地路径**以列表中某一行开头**的不会传输。例如 `--ignore-list-path=./ignore-list.txt`，文件内容为：
 
 ```text
 test2/
 test1
 ```
 
-则源数据中遇到这些路径都会被跳过，不传输：test2/abc.zip, test1/abc.zip, test1, test1.zip, test2/cde/efg等...
-而这些路径则会正常传输，因为开头Prefix不一致：test3/test1, test3/test2/ 等...
+- 会被跳过：`test2/abc.zip`、`test1/abc.zip`、`test1`、`test1.zip`、`test2/cde/efg`
+- 会正常传输（前缀不匹配）：`test3/test1`、`test3/test2/`
 
 ## 集群模式
 
-### 集群模式的 List 模块使用
+集群模式由一个扫描节点和多个传输节点组成，通过 SQS 队列分发任务。
 
-对比源Bucket/Prefix和目的Bucket/Prefix，把不一致的对象信息写入SQS队列，以便后续的传输节点使用。  
-需要指定源S3和目的S3的URL，另还需要指定一个SQS用于发送任务列表，包括SQS的url和能访问这个SQS所用的AWS profile。不指定 sqs profile 则程序会自动从 EC2 IAM Role 获取权限，Region名称会从sqs-url自动提取。  
-可选：  
-设置把对比扫描出来的任务列表存入文件 --joblist-write-to-filepath；  
-设置把SQS发送的日志存入文件 --sqs-log-to-filename  
+两种节点都需要：
+
+- 源和目的 URL
+- `--sqs-url`：SQS 队列 URL，Region 会从 URL 中自动提取
+- `--sqs-profile`：访问 SQS 使用的 profile；不指定则使用 EC2 IAM Role
+
+### 扫描节点（SQS_SEND）
+
+对比源 Bucket/Prefix 和目的 Bucket/Prefix，把不一致的对象作为任务写入 SQS。
+
+可选参数：
+
+- `--joblist-write-to-filepath`：把扫描出的任务列表写入文件
+- `--sqs-log-to-filename`：把发送到 SQS 的消息日志写入文件
 
 ```shell
-./s3trans s3://from_bucket/ s3://to_bucket/prefix --from-profile us --to-profile bjs \
-    --work-mode SQS_SEND
+./s3trans s3://from_bucket/ s3://to_bucket/prefix \
+    --from-profile us --to-profile bjs \
+    --work-mode SQS_SEND \
     --sqs-profile us \
-    --sqs-url "https://sqs.region.amazonaws.com/my_account_number/sq_queue_sname" \
+    --sqs-url "https://sqs.<region>.amazonaws.com/<account_id>/<queue_name>" \
     --joblist-write-to-filepath "./my_joblist.log" \
-    --sqs-log-to-filename  "./sqssent.log" \
+    --sqs-log-to-filename "./sqssent.log" \
     -y -l -n 8
 ```
 
-### 集群模式的传输节点使用
+### 传输节点（SQS_CONSUME）
 
-从SQS队列中获取任务列表，然后传输数据。需要指定源S3和目的S3的URL，另还需要指定一个SQS用于发送任务列表，包括SQS的url和能访问这个SQS所用的AWS profile。不指定 sqs profile 则程序会自动从 EC2 IAM Role 获取权限，Region名称会从sqs-url自动提取。  
+从 SQS 获取任务并传输数据。可以在多台机器上同时运行。
 
 ```shell
-./s3trans s3://from_bucket/prefix s3://to_bucket/ --from-profile us --to-profile bjs \
-    --work-mode SQS_CONSUME
+./s3trans s3://from_bucket/prefix s3://to_bucket/ \
+    --from-profile us --to-profile bjs \
+    --work-mode SQS_CONSUME \
     --sqs-profile us \
-    --sqs-url "https://sqs.region.amazonaws.com/my_account_number/sq_queue_sname" \
+    --sqs-url "https://sqs.<region>.amazonaws.com/<account_id>/<queue_name>" \
     -y -l -n 8
 ```
 
-## 下载从 Presign URL 或 URL 列表
+## 从 Presign URL 或 URL 列表下载
 
-多线程并发下载单一个 URL (presign url)
+多线程下载单个 URL（如 Presign URL），URL 需要用引号包起来：
 
 ```shell
-./s3trans "https://your_bucket.s3.region.amazonaws.com/prefix/filename?X-Amz-Algorithm=xxxx&&X-Amz-Credential=xxxx&&X-Amz-Date=xxxx&&X-Amz-Expires=xxxx&X-Amz-SignedHeaders=host&X-Amz-Signature=xxxx" /localpath_download_to/
+./s3trans "https://your_bucket.s3.region.amazonaws.com/prefix/filename?X-Amz-Algorithm=xxxx&X-Amz-Credential=xxxx&X-Amz-Date=xxxx&X-Amz-Expires=xxxx&X-Amz-SignedHeaders=host&X-Amz-Signature=xxxx" /localpath_download_to/
 ```
 
-多线程并发按照 URL 列表下载，下例子中 URL 列表文件名为 list_file.txt，文件中每行为一个 presign URL
+按 URL 列表文件下载，文件中每行一个 URL：
 
 ```shell
-./s3trans /mypath/list_file.txt /localpath_download_to/
+./s3trans /mypath/list_file.txt /localpath_download_to/ \
     --work-mode HTTP_DOWNLOAD_LIST
 ```
 
-## 其他使用帮助
+## 参数说明
 
-./s3trans -h  
-  
-s3trans 从源传输数据到目标  
-  ./s3trans FROM_URL TO_URL [OPTIONS]  
-  FROM_URL: 数据源的URL，例如 /home/user/data or s3://bucket/prefix  
-  TO_URL: 传输目标的URL，例如 /home/user/data or s3://bucket/prefix  
-  
-Usage:  
-  s3trans FROM_URL TO_URL [flags]  
-  
-```shell
-Flags:  
-      --acl string                目标S3桶的ACL，private表示只有对象所有者可以读写，例如 private|public-read|public-read-write|authenticated-read|aws-exec-read|bucket-owner-read|bucket-owner-full-control ，不设置则默认根据S3的默认设置，通常是 private 模式 
-      --from-endpoint string      数据源的 API Endpoint 例如 https://storage.googleapis.com; https://oss-shenzhen.aliyuncs.com; https://cos.<region>.myqcloud.com 如果是AWS S3或本地路径，无需指定这个 Endpoint  
-      --from-profile string       数据源在~/.aws/credentials中的AWS profile，如果不指定profile则用default profile，如果没有default profile，则需指定region  
-      --force-path-style          设置为true时，可强制请求使用路径样式寻址，而不是域名。参考：http://docs.aws.amazon.com/AmazonS3/latest/dev/VirtualHosting.html
-      --from-region string        数据源的区域，例如 cn-north-1. 如果未指定，但有设置 profile 则会自动找S3的所在 Region  
-  -h, --help                      帮助文档  
-      --http-timeout int          API请求超时（秒）（默认30）  
-  -l, --list-target               推荐使用。列出目标S3桶，传输之前先比较现有对象。因为列表方式比逐个对象请求检查是否存在更有效率，只是因为需要等待列出所有对象进行比较，然后再开始传输所以感觉启动较慢。为了缓解这个问题，此应用程序利用多线程并行List，进行快速列表；如果没有设置--list-target参数，就不List目标S3桶了，而是在传输每个对象之前，检查每个目标对象，这会消耗更多API调用，但开始更快；如果完全不希望做对比，直接覆盖，则用下面提到的--skip-compare参数，而不用--list-target了； 
-      --max-retries int           API请求最大重试次数（默认5）  
-      --no-sign-request           源桶不需要请求签名（即允许匿名）的情况  
-  -n, --num-workers int           NumWorkers x 1 个并发线程传输文件；NumWorkers x 2 每个文件的并发分片同时传输的线程数；NumWorkers x 4 List目标桶的并发线程数；推荐NumWorkers <= vCPU数量（默认4）  
-      --request-payer             源桶要求请求者支付的情况  
-      --resumable-threshold int   当文件大小（MB）大于此值时，使用断点续传。（默认50）  
-  -s, --skip-compare              跳过比较源和目标S3对象的名称和大小。直接覆盖所有对象。不列出目标也不检查目标对象是否已存在。  
-      --sqs-profile string        work-mode为SQS_SEND或SQS_CONSUME的场景下，为访问SQS队列使用~/.aws/credentials中的哪个AWS profile，不指定sqs profile则程序会自动从EC2 IAM Role获取权限，Region名称会从sqs-url自动提取。  
-      --sqs-url string            work-mode为SQS_SEND或SQS_CONSUME的场景下，指定发送或消费消息的SQS队列URL，例如 https://sqs.us-east-1.amazonaws.com/my_account/my_queue_name  
-      --storage-class string      目标S3桶的存储类，例如 STANDARD|REDUCED_REDUNDANCY|STANDARD_IA|ONEZONE_IA|INTELLIGENT_TIERING|GLACIER|DEEP_ARCHIVE|OUTPOSTS|GLACIER_IR|SNOW 或其他S3兼容的  
-      --to-endpoint string        数据传输目标的端点，例如 https://storage.googleapis.com . 如果是AWS S3或本地路径，无需指定这个  
-      --to-profile string         数据传输目标在~/.aws/credentials中的AWS profile，如果不指定profile则用default profile，如果没有default profile，则需指定region    
-      --to-region string          数据传输目标的区域，例如 cn-north-1. 如果未指定，但有设置 profile 则会自动找S3的所在 Region  
-      --transfer-metadata         从源S3桶获取元数据并上传到目标对象。这需要每传输一个对象都通过API调用获取源文件元数据。  
-      --work-mode string          SQS_SEND | SQS_CONSUME | DRYRUN | HTTP_DOWNLOAD_LIST; SQS_SEND：扫描节点，表示列出源S3和目标S3进行比较，并发送传输任务消息到SQS队列；SQS_CONSUME： 工作节点，表示从SQS队列获取任务消息并从来源S3传输对象到S3; HTTP_DOWNLOAD_LIST：从一个文件中的 presign url 列表（即一个http列表）下载；  
-  -y, --y                         忽略等待确认，直接执行；DRYRUN是只比较源和目的桶，统计数量和Size，不传输数据  
-```
+### 源和目的
 
-## 其他说明
+| 参数 | 说明 |
+| --- | --- |
+| `--from-profile` | 源在 `~/.aws/credentials` 中的 profile。不指定则用 default profile；没有 default profile 时需指定 Region |
+| `--from-region` | 源 Region，例如 `cn-north-1`。未指定但设置了 profile 时自动查询 Bucket 的 Region |
+| `--from-endpoint` | 源 Endpoint，例如 `https://storage.googleapis.com`、`https://oss-shenzhen.aliyuncs.com`、`https://cos.<region>.myqcloud.com`。AWS S3 或本地路径无需指定 |
+| `--to-profile` | 目的在 `~/.aws/credentials` 中的 profile，规则同上 |
+| `--to-region` | 目的 Region，规则同上 |
+| `--to-endpoint` | 目的 Endpoint，规则同上 |
+| `--force-path-style` | 强制使用路径样式寻址（path-style）而不是虚拟主机样式。参考 [Virtual hosting of buckets](http://docs.aws.amazon.com/AmazonS3/latest/dev/VirtualHosting.html) |
+| `--no-sign-request` | 源桶允许匿名访问，请求不签名 |
+| `--request-payer` | 源桶要求请求者付费 |
 
-### S3 触发 SQS 的 Policy示例
+### 目的对象属性
 
-写入SQS权限："Service": "s3.amazonaws.com"
-读取SQS权限：EC2 Role 或直接填 AWS Account Number
+| 参数 | 说明 |
+| --- | --- |
+| `--storage-class` | 目的存储级别，例如 `STANDARD`、`REDUCED_REDUNDANCY`、`STANDARD_IA`、`ONEZONE_IA`、`INTELLIGENT_TIERING`、`GLACIER`、`DEEP_ARCHIVE`、`OUTPOSTS`、`GLACIER_IR`、`SNOW`，或其他 S3 兼容存储支持的值 |
+| `--acl` | 目的对象 ACL，例如 `private`、`public-read`、`public-read-write`、`authenticated-read`、`aws-exec-read`、`bucket-owner-read`、`bucket-owner-full-control`。不设置则使用桶的默认设置（通常是 `private`） |
+| `--transfer-metadata` | 获取源对象的 Metadata 并写到目的对象。每个对象多一次 API 调用 |
 
-```json
-{
-  "Version": "2008-10-17",
-  "Id": "__default_policy_ID",
-  "Statement": [
-    {
-      "Sid": "__owner_statement",
-      "Effect": "Allow",
-      "Principal": {
-        "AWS": "arn:aws:iam::my_account_number:root"
-      },
-      "Action": "SQS:*",
-      "Resource": "arn:aws:sqs:us-west-2:my_account_number:s3_migration_queque"
-    },
-    {
-      "Sid": "__sender_statement",
-      "Effect": "Allow",
-      "Principal": {
-        "Service": "s3.amazonaws.com"
-      },
-      "Action": "SQS:SendMessage",
-      "Resource": "arn:aws:sqs:us-west-2:my_account_number:s3_migration_queque"
-    },
-    {
-      "Sid": "__receiver_statement",
-      "Effect": "Allow",
-      "Principal": {
-        "AWS": "arn:aws:iam::my_account_number:root"
-      },
-      "Action": [
-        "SQS:ChangeMessageVisibility",
-        "SQS:DeleteMessage",
-        "SQS:ReceiveMessage"
-      ],
-      "Resource": "arn:aws:sqs:us-west-2:my_account_number:s3_migration_queque"
-    }
-  ]
-}
+### 对比与执行
 
-```
+| 参数 | 说明 |
+| --- | --- |
+| `-l`, `--list-target` | **推荐。** 先 List 目的桶，与源对比后再传输。比逐个 Head 更高效、更省费用，但要等 List 完成才开始传输（已用并行 List 缓解）。不设置时，传输每个对象前先 Head 目的对象检查，启动更快但 API 调用更多 |
+| `-s`, `--skip-compare` | 不对比源和目的，直接覆盖所有对象。不 List 也不 Head 目的 |
+| `--ignore-list-path` | 排除列表文件路径，见 [排除列表](#排除列表) |
+| `-y`, `--y` | 跳过确认，直接执行 |
+| `--work-mode` | 工作模式，见下表。不设置时根据源和目的自动识别 |
 
-### 配置文件
+`--work-mode` 取值：
 
-如果不使用上面的命令行参数，而使用配置文件，可以在程序运行目录下写一个config.yaml文件，内容如下。然后只需要运行 ./s3trans FROM_URL TO_URL 即可。
+| 取值 | 说明 |
+| --- | --- |
+| `SQS_SEND` | 扫描节点：List 源和目的进行对比，把传输任务发送到 SQS |
+| `SQS_CONSUME` | 传输节点：从 SQS 获取任务，把对象从源传输到目的 |
+| `DRYRUN` | 只对比源和目的，统计需要传输的对象数量和大小，不传输 |
+| `HTTP_DOWNLOAD_LIST` | 从文件中读取 URL 列表（每行一个 Presign URL）并下载 |
+
+### 性能与重试
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-n`, `--num-workers` | 4 | 并发数 n，详见下方 [并发数 -n 的含义](#并发数--n-的含义)。推荐 n 不超过 vCPU 数量 |
+| `--chunk-size` | 5 | 分片大小（MB） |
+| `--resumable-threshold` | 50 | 文件大于该值（MB）时使用断点续传 |
+| `--http-timeout` | 30 | API 请求超时（秒） |
+| `--max-retries` | 5 | API 请求最大重试次数 |
+| `--retry-delay` | 5 | 重试间隔（秒） |
+| `--db-location` | `./download-status.db` | 记录下载断点续传状态的本地数据库文件 |
+
+#### 并发数 -n 的含义
+
+| 环节 | 并发上限 | 说明 |
+| --- | --- | --- |
+| 文件 | n | 同时处理的文件数，所有模式相同 |
+| 单个文件的分片 | 4n | 每个文件最多 4n 个分片同时传输 |
+| List 目的桶 / 源桶 | 4n | 按目录前缀递归并发 List |
+| SQS_SEND 发送消息 | n | n 个线程批量发送，每批 10 条 |
+| SQS_CONSUME 消费消息 | n | n 个线程拉取消息，共享"文件"并发上限 n |
+
+因此上传和 S3 到 S3 传输时，同时进行的分片请求最多约 n × 4n = 4n²（例如 `-n 8` 时最多 256 个）。例外：从 S3 下载到本地时，超过断点续传阈值的大文件共享同一个 4n 的分片并发池，所以分片总并发最多 4n。
+
+### 集群模式（SQS）
+
+| 参数 | 说明 |
+| --- | --- |
+| `--sqs-url` | 发送或消费任务的 SQS 队列 URL，例如 `https://sqs.us-east-1.amazonaws.com/my_account/my_queue_name` |
+| `--sqs-profile` | 访问 SQS 使用的 profile。不指定则使用 EC2 IAM Role，Region 从 `--sqs-url` 自动提取 |
+| `--joblist-write-to-filepath` | 把对比得到的任务列表写入该文件，例如 `./joblist.txt` |
+| `--sqs-log-to-filename` | 把发送到 SQS 的消息日志写入该文件，例如 `./sqs-log.txt` |
+
+## 配置文件
+
+除了命令行参数，也可以在程序运行目录下创建 `config.yaml`，之后只需运行 `./s3trans FROM_URL TO_URL`。命令行参数优先于配置文件。
 
 ```yaml
 from-profile: "your_from_profile"
@@ -261,11 +337,12 @@ from-endpoint: "your_from_endpoint"
 to-endpoint: "your_to_endpoint"
 from-region: "your_from_region"
 to-region: "your_to_region"
+force-path-style: false
 storage-class: "your_storage_class"
 acl: "your_acl"
 no-sign-request: false
 request-payer: false
-db-location: "./your_download_status.db"
+db-location: "./download-status.db"
 list-target: false
 skip-compare: false
 transfer-metadata: false
@@ -284,13 +361,55 @@ sqs-log-to-filename: "your_sqs_log_to_filename"
 ignore-list-path: "your_ignore_list_path"
 ```
 
-还可以把以上配置写入环境变量。
+## 附录：SQS 访问策略示例
+
+适用于由 S3 事件通知触发写入 SQS 的场景：
+
+- 写入 SQS：`"Service": "s3.amazonaws.com"`
+- 读取 SQS：EC2 Role 或 AWS 账号
+
+```json
+{
+  "Version": "2008-10-17",
+  "Id": "__default_policy_ID",
+  "Statement": [
+    {
+      "Sid": "__owner_statement",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::my_account_number:root"
+      },
+      "Action": "SQS:*",
+      "Resource": "arn:aws:sqs:us-west-2:my_account_number:s3_migration_queue"
+    },
+    {
+      "Sid": "__sender_statement",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "s3.amazonaws.com"
+      },
+      "Action": "SQS:SendMessage",
+      "Resource": "arn:aws:sqs:us-west-2:my_account_number:s3_migration_queue"
+    },
+    {
+      "Sid": "__receiver_statement",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::my_account_number:root"
+      },
+      "Action": [
+        "SQS:ChangeMessageVisibility",
+        "SQS:DeleteMessage",
+        "SQS:ReceiveMessage"
+      ],
+      "Resource": "arn:aws:sqs:us-west-2:my_account_number:s3_migration_queue"
+    }
+  ]
+}
+```
 
 ## License
-  
-This library is licensed under the MIT-0 License. See the LICENSE file.
-  
-  ******
-  Author: Huang, Zhuobin (James)
-  ******
-  
+
+This library is licensed under the MIT-0 License. See the [LICENSE](LICENSE) file.
+
+Author: Huang, Zhuobin (James)
