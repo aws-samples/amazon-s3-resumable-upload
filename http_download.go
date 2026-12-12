@@ -38,40 +38,75 @@ func startHttpDownload(from, to BInfo) error {
 		defer file.Close()
 
 		scanner := bufio.NewScanner(file)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024) // presign url 可能很长
 		for scanner.Scan() {
-			httpList = append(httpList, scanner.Text())
+			line := strings.TrimSpace(scanner.Text())
+			if line != "" {
+				httpList = append(httpList, line)
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			log.Println("Failed to read file of HTTP_DOWNLOAD_LIST", err)
+			return err
 		}
 		log.Println("Read local file of HTTP_DOWNLOAD_LIST, total:", len(httpList))
 	}
 
+	seen := make(map[string]string) // 本地文件名 -> URL，避免不同 URL 写到同一个本地文件
 	for _, thisUrl := range httpList {
+		localPath, err := httpLocalPath(thisUrl)
+		if err != nil {
+			log.Println(err)
+			markFailed()
+			continue
+		}
+		if prev, ok := seen[localPath]; ok {
+			log.Printf("Skipping %s, local file %s is already used by %s\n", thisUrl, localPath, prev)
+			markFailed()
+			continue
+		}
+		seen[localPath] = thisUrl
+
 		semFile.Acquire(context.Background(), 1) //从线程信号池中获取，没有线程可用了就阻塞等待
 		atomic.AddInt32(&runningGoroutines, 1)   //线程计数
 		wg.Add(1)
-		go downloadHTTPFile(thisUrl, &wg, semFile)
+		go func(thisUrl, localPath string) {
+			defer wg.Done()
+			defer semFile.Release(1)
+			defer atomic.AddInt32(&runningGoroutines, -1)
+			if err := downloadHTTPFile(thisUrl, localPath); err != nil {
+				log.Println("Failed to download:", localPath, err)
+				markFailed()
+			}
+		}(thisUrl, localPath)
 	}
 	wg.Wait()
 	return nil
 }
 
-func downloadHTTPFile(thisUrl string, wg *sync.WaitGroup, semFile *semaphore.Weighted) error {
-	defer wg.Done()
-	defer semFile.Release(1)
-	defer atomic.AddInt32(&runningGoroutines, -1)
-
-	// Download each object
+// httpLocalPath 根据 URL 的文件名生成本地路径
+func httpLocalPath(thisUrl string) (string, error) {
 	URL, err := url.Parse(thisUrl)
 	if err != nil {
-		log.Printf("Invalid HTTP URL: %s, %v\n", thisUrl, err)
+		return "", fmt.Errorf("invalid HTTP URL: %s, %w", thisUrl, err)
+	}
+	fileName := path.Base(strings.TrimSuffix(URL.Path, "/"))
+	if fileName == "" || fileName == "." || fileName == "/" || fileName == ".." {
+		return "", fmt.Errorf("cannot get file name from URL: %s", thisUrl)
+	}
+	return safeLocalPath(to.url, fileName)
+}
+
+func downloadHTTPFile(thisUrl, localPath string) error {
+	URL, err := url.Parse(thisUrl)
+	if err != nil {
 		return err
 	}
-	from.bucket = strings.Split(URL.Host, ".")[0]
+	host := URL.Host
 	fullPrefix := strings.TrimSuffix(strings.TrimPrefix(URL.Path, "/"), "/")
-	fileName := filepath.Base(fullPrefix)
-	localPath := filepath.Join(to.url, fileName)
 
 	// Get the file size
-	fileSize, err := getHTTPFileSize(thisUrl)
+	fileSize, etag, err := getHTTPFileSize(thisUrl)
 	if err != nil {
 		log.Println("Failed to get file size:", thisUrl, err)
 		return err
@@ -90,7 +125,6 @@ func downloadHTTPFile(thisUrl string, wg *sync.WaitGroup, semFile *semaphore.Wei
 	}
 
 	log.Println("   Start to https download:", localPath)
-	multipart_download_finished := false
 
 	// Create necessary directories
 	thisdir := filepath.Dir(localPath)
@@ -99,76 +133,85 @@ func downloadHTTPFile(thisUrl string, wg *sync.WaitGroup, semFile *semaphore.Wei
 		return err
 	}
 
-	file, err := os.OpenFile(localPath+".s3tmp", os.O_CREATE|os.O_WRONLY, 0644)
+	tmpPath := localPath + ".s3tmp"
+	// list parts numbers. 断点记录以 host + path 区分，不包含会变化的签名参数
+	fileInfo := FileInfo{
+		FromKey:    fullPrefix,
+		FromBucket: host,
+		Size:       fileSize,
+		ETag:       etag,
+	}
+	// 临时文件不存在时，数据库中的断点记录已经无效
+	if _, err := os.Stat(tmpPath); os.IsNotExist(err) {
+		deleteDownloadParts(fileInfo)
+	}
+	file, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		log.Println("Failed to create s3tmp file:", localPath, err)
 		return err
 	}
-	defer func() {
-		file.Close() // 确保在 file close之后再执行rename
-		if multipart_download_finished {
-			// 检查文件是否存在, 如果文件存在，重命名为 localPath
-			if _, err := os.Stat(localPath + ".s3tmp"); err == nil {
-				//
-				if err := os.Rename(localPath+".s3tmp", localPath); err != nil {
-					log.Println(err, localPath)
-				}
-			} else if !os.IsNotExist(err) {
-				log.Println(err, localPath)
-			} // 如果文件不存在，跳过
-		}
-	}()
-
-	// list parts numbers
-	fileInfo := FileInfo{
-		FromKey:    fullPrefix,
-		FromBucket: from.bucket,
-		Size:       fileSize,
-		File:       file,
+	if err := file.Truncate(fileSize); err != nil {
+		file.Close()
+		return err
 	}
+	fileInfo.File = file
+
 	indexList, chunkSizeAuto := split(fileInfo, cfg.ChunkSize)
-	partnumberList, _ := getDownloadedParts(fileInfo)
+	partnumberList, _ := getDownloadedParts(fileInfo, chunkSizeAuto)
 	if len(partnumberList) != 0 {
 		log.Printf("Exist %d/%d parts on local path: %s, %v\n", len(partnumberList), len(indexList), localPath+".s3tmp", partnumberList)
 	}
 
 	// Follow indexList to download parts
 	var wg2 sync.WaitGroup
-	semPart := semaphore.NewWeighted(int64(cfg.NumWorkers * 4)) // 并发量为NumWorkers的信号量 for parts
+	var failedParts int64
+	semPart := semaphore.NewWeighted(int64(cfg.NumWorkers * 4)) // 并发量为NumWorkers*4的信号量 for parts
 
 	for i, offset := range indexList {
-		if !contains(partnumberList, i+1) {
-			size := chunkSizeAuto
-			if offset+chunkSizeAuto > fileInfo.Size {
-				size = fileInfo.Size - offset
-			}
-			partInfo := PartInfo{
-				FromBucket: from.bucket,
-				FromKey:    fullPrefix,
-				URL:        thisUrl,
-				PartNumber: int64(i + 1),
-				Size:       size,
-				Offset:     offset,
-				TotalParts: int64(len(indexList)),
-			}
-
-			semPart.Acquire(context.Background(), 1) //从线程池中获取，没有线程可用了就阻塞等待
-			atomic.AddInt32(&runningGoroutines, 1)   //线程计数
-			wg2.Add(1)
-			go downloadHttpChunk(partInfo, fileInfo.File, &wg2, semPart)
+		if contains(partnumberList, i+1) {
+			continue
 		}
+		partInfo := PartInfo{
+			FromBucket: host,
+			FromKey:    fullPrefix,
+			URL:        thisUrl,
+			PartNumber: int64(i + 1),
+			Size:       partSize(indexList, i, chunkSizeAuto, fileInfo.Size),
+			Offset:     offset,
+			TotalParts: int64(len(indexList)),
+		}
+		if partInfo.Size == 0 {
+			continue // 0 字节文件
+		}
+
+		semPart.Acquire(context.Background(), 1) //从线程池中获取，没有线程可用了就阻塞等待
+		atomic.AddInt32(&runningGoroutines, 1)   //线程计数
+		wg2.Add(1)
+		go func(partInfo PartInfo) {
+			if err := downloadHttpChunk(partInfo, fileInfo, chunkSizeAuto, file, &wg2, semPart); err != nil {
+				atomic.AddInt64(&failedParts, 1)
+			}
+		}(partInfo)
 	}
-	// Clean up download part records, statstic counts
 	wg2.Wait()
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if failedParts > 0 {
+		// 保留临时文件和断点记录，下次运行时只下载失败的分片
+		return fmt.Errorf("%d parts failed, run again to resume", failedParts)
+	}
+	if err := os.Rename(tmpPath, localPath); err != nil {
+		return err
+	}
 	deleteDownloadParts(fileInfo)
-	multipart_download_finished = true
 	log.Println("   Finish https download:", localPath)
 	atomic.AddInt64(&objectCount, 1)
 	atomic.AddInt64(&sizeCount, fileSize)
 	return nil
 }
 
-func downloadHttpChunk(partInfo PartInfo, file *os.File, wg *sync.WaitGroup, semPart *semaphore.Weighted) error {
+func downloadHttpChunk(partInfo PartInfo, fileInfo FileInfo, chunkSize int64, file *os.File, wg *sync.WaitGroup, semPart *semaphore.Weighted) error {
 	defer wg.Done()
 	defer semPart.Release(1)
 	defer atomic.AddInt32(&runningGoroutines, -1)
@@ -185,7 +228,7 @@ func downloadHttpChunk(partInfo PartInfo, file *os.File, wg *sync.WaitGroup, sem
 	}
 
 	// Record the download part
-	recordDownloadPart(partInfo)
+	recordDownloadPart(fileInfo, chunkSize, partInfo.PartNumber)
 	log.Printf("===Downloaded part s3://%s part:%d/%d\n", path.Join(partInfo.FromBucket, partInfo.FromKey), partInfo.PartNumber, partInfo.TotalParts)
 	return nil
 
@@ -217,6 +260,10 @@ func getHTTPFileBody(partInfo PartInfo) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	// 服务器不支持 Range 时会返回 200 和完整内容，不能当作分片数据写入
+	if resp.StatusCode != http.StatusPartialContent {
+		return nil, fmt.Errorf("unexpected status code %d for range request of part %d", resp.StatusCode, partInfo.PartNumber)
+	}
 
 	buffer := make([]byte, partInfo.Size)
 	_, err = io.ReadFull(resp.Body, buffer)
@@ -228,11 +275,11 @@ func getHTTPFileBody(partInfo PartInfo) ([]byte, error) {
 	return buffer, nil
 }
 
-func getHTTPFileSize(thisUrl string) (int64, error) {
+// getHTTPFileSize 用 Range: bytes=0-0 请求获取文件大小和 ETag
+func getHTTPFileSize(thisUrl string) (int64, string, error) {
 	req, err := http.NewRequest("GET", thisUrl, nil)
 	if err != nil {
-		log.Println("Failed to create request for:", thisUrl, err)
-		return 0, err
+		return 0, "", err
 	}
 	req.Header.Set("Range", "bytes=0-0")
 
@@ -247,29 +294,21 @@ func getHTTPFileSize(thisUrl string) (int64, error) {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Println("Failed to GET file size for:", thisUrl, err)
-		return 0, err
+		return 0, "", err
 	}
 	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode != http.StatusPartialContent {
-		log.Println("unexpected status code while GET file size:", resp.StatusCode, thisUrl)
-		return 0, err
+		return 0, "", fmt.Errorf("unexpected status code %d while getting file size (range request not supported or URL expired)", resp.StatusCode)
 	}
-	fileSizeStr := resp.Header.Get("Content-Range")
-	if fileSizeStr == "" {
-		log.Println("missing Content-Range header while GET file size for:", thisUrl)
-		return 0, err
+	contentRange := resp.Header.Get("Content-Range")
+	parts := strings.Split(contentRange, "/")
+	if len(parts) != 2 || parts[1] == "*" {
+		return 0, "", fmt.Errorf("invalid Content-Range header %q", contentRange)
 	}
-	parts := strings.Split(fileSizeStr, "/")
-	if len(parts) != 2 {
-		log.Println("invalid Content-Range header format while GET file size for:", thisUrl)
-		return 0, err
-	}
-
 	fileSize, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil {
-		log.Println("Failed to parse file size for:", thisUrl, err)
-		return 0, err
+		return 0, "", fmt.Errorf("failed to parse file size from %q: %w", contentRange, err)
 	}
-	return fileSize, nil
+	return fileSize, resp.Header.Get("ETag"), nil
 }

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -62,6 +63,8 @@ type MetaStruct struct {
 type FileInfo struct {
 	FromKey, FromBucket, ToKey, ToBucket string
 	Size                                 int64
+	ETag                                 string    // 源对象 ETag，用于断点续传时判断源对象是否变化
+	ModTime                              time.Time // 源文件/对象的最后修改时间，用于判断已有的 Multipart Upload 是否可以复用
 	File                                 *os.File
 	Others                               MetaStruct
 }
@@ -78,6 +81,7 @@ type RetryFunc func() error
 var (
 	from, to               BInfo
 	objectCount, sizeCount int64
+	failedCount            int64 // 传输失败的对象数量
 	runningGoroutines      int32 // 当前正在运行的 goroutine 的数量
 	cfg                    Config
 	sqsSvc                 *sqs.SQS
@@ -91,9 +95,10 @@ var rootCmd = &cobra.Command{
 	FROM_URL: The url of data source, e.g. /home/user/data or s3://bucket/prefix
 	TO_URL: The url of data transfer target, e.g. /home/user/data or s3://bucket/prefix
 	For example:
-	./s3trans s3://bucket/prefix s3://bucket/prefix -from_profile sin -to_profile bjs
-	./s3trans s3://bucket/prefix /home/user/data -from_profile sin 
-	`,
+	./s3trans s3://bucket/prefix s3://bucket/prefix --from-profile sin --to-profile bjs
+	./s3trans s3://bucket/prefix /home/user/data --from-profile sin
+
+`,
 	Args: cobra.ExactArgs(2), // 要求必须提供2个参数
 	Run: func(cmd *cobra.Command, args []string) {
 		// args[0] 是 FROM_URL, args[1] 是 TO_URL
@@ -105,7 +110,8 @@ var rootCmd = &cobra.Command{
 func init() {
 	rootCmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
 		fmt.Print(cmd.Long)
-		os.Exit(0)
+		fmt.Print(cmd.UsageString())
+		os.Exit(0) // Run 只记录参数，打印帮助后必须退出，否则会继续执行传输流程
 	})
 	cobra.OnInitialize(initConfig)
 	rootCmd.PersistentFlags().String("from-profile", "", "The AWS profile in ~/.aws/credentials of data source")
@@ -199,6 +205,7 @@ func getConfig() {
 	to.ACL = viper.GetString("acl")
 	from.noSignRequest = viper.GetBool("no-sign-request")
 	from.requestPayer = viper.GetBool("request-payer")
+	cfg.WorkMode = strings.ToUpper(strings.TrimSpace(cfg.WorkMode))
 	cfg.ResumableThreshold = cfg.ResumableThreshold * 1024 * 1024
 	cfg.ChunkSize = cfg.ChunkSize * 1024 * 1024
 
@@ -268,14 +275,15 @@ func main() {
 	fmt.Printf(" HttpTimeout: %ds\n MaxRetries: %d\n ResumableThreshold: %s\n", cfg.HttpTimeout, cfg.MaxRetries, ByteCountSI(cfg.ResumableThreshold))
 	fmt.Printf(" ChunkSize: %s\n", ByteCountSI(cfg.ChunkSize))
 	fmt.Printf(" WorkMode: %s\n SQS_PROFILE: %s\n SQS_URL: %s\n", cfg.WorkMode, cfg.SQSProfile, cfg.SQSUrl)
-	// fmt.Printf("Start to transfer data? (y/n): \n")
-	// if !cfg.YPtr {
-	// 	var answer string
-	// 	fmt.Scanln(&answer)
-	// 	if answer != "y" {
-	// 		log.Fatalln("Exit app with n command.")
-	// 	}
-	// }
+	// 交互式终端下，未设置 -y 时需要确认；非交互运行（如 systemd、nohup、管道）不等待确认
+	if !cfg.YPtr && isInteractive() {
+		fmt.Printf("Start to transfer data? (y/n): ")
+		var answer string
+		fmt.Scanln(&answer)
+		if strings.ToLower(strings.TrimSpace(answer)) != "y" {
+			log.Fatalln("Exit app with n command.")
+		}
+	}
 	switch {
 	case strings.ToUpper(cfg.WorkMode) == "DRYRUN":
 		err := compareBucket(from, to, nil)
@@ -332,9 +340,30 @@ func main() {
 	default:
 		log.Fatal("ERR WorkMode, invalid FROM_URL or TO_URL")
 	}
-	log.Printf("\n\nTotalObjects:%d, TotalSizes:%s(%d). The program ran for %v\n", objectCount, ByteCountSI(sizeCount), sizeCount, time.Since(startTime))
+	log.Printf("\n\nTotalObjects:%d, TotalSizes:%s(%d), FailedObjects:%d. The program ran for %v\n", objectCount, ByteCountSI(sizeCount), sizeCount, atomic.LoadInt64(&failedCount), time.Since(startTime))
 	log.Println("From:", from.url)
 	log.Println("To:", to.url)
+	if atomic.LoadInt64(&failedCount) > 0 {
+		log.Printf("%d objects failed to transfer, please check the log and run again\n", failedCount)
+		os.Exit(1)
+	}
+}
+
+// isInteractive 判断标准输入是否是终端。/dev/null 也是字符设备，需要排除（systemd 等默认把 stdin 指向 /dev/null）
+func isInteractive() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	if devNull, err := os.Stat(os.DevNull); err == nil && os.SameFile(fi, devNull) {
+		return false
+	}
+	return true
+}
+
+// markFailed 记录一个传输失败的对象
+func markFailed() {
+	atomic.AddInt64(&failedCount, 1)
 }
 
 type RetryRoundTripper struct {
@@ -348,13 +377,29 @@ func (rrt *RetryRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	var err error
 
 	for i := 0; i <= rrt.Retries; i++ {
-		resp, err = rrt.Proxied.RoundTrip(req)
-		if err != nil {
-			log.Printf("HTTP API Request failed and retry: %s", err)
-			time.Sleep(rrt.Delay)
-			continue
+		if i > 0 {
+			// 请求 body 已被上一次发送读取，只有能重新获取 body 的请求才可以安全重试
+			if req.Body != nil && req.Body != http.NoBody {
+				if req.GetBody == nil {
+					return resp, err
+				}
+				body, bodyErr := req.GetBody()
+				if bodyErr != nil {
+					return resp, err
+				}
+				req.Body = body
+			}
+			select {
+			case <-req.Context().Done():
+				return resp, err
+			case <-time.After(rrt.Delay):
+			}
 		}
-		break
+		resp, err = rrt.Proxied.RoundTrip(req)
+		if err == nil {
+			break
+		}
+		log.Printf("HTTP API Request failed and retry: %s", err)
 	}
 	return resp, err
 }
@@ -465,7 +510,7 @@ func getSQSsess() *sqs.SQS {
 		SharedConfigState: session.SharedConfigEnable,
 	})
 	if err != nil {
-		log.Fatalf("Failed to create SQS session with reading ~/.aws/credentials profile: %s, err: %v\n", from.profile, err)
+		log.Fatalf("Failed to create SQS session with reading ~/.aws/credentials profile: %s, err: %v\n", cfg.SQSProfile, err)
 	}
 	sqsSvc := sqs.New(sqssess)
 	return sqsSvc

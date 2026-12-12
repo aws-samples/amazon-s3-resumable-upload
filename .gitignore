@@ -1,9 +1,11 @@
 .DS_Store
-.*
+.vscode/
+.idea/
 __*
 
 *.yaml
 *.txt
 *.db
 *.log
+*.s3tmp
 s3trans

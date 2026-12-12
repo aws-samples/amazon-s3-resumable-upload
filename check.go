@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"path"
 	"sync"
@@ -25,6 +24,7 @@ func checkPartnumberList(svc *s3.S3, bucket, key, uploadId string) ([]PartInfo, 
 			partNumbers = append(partNumbers, PartInfo{
 				PartNumber: *part.PartNumber,
 				Etag:       *part.ETag,
+				Size:       aws.Int64Value(part.Size),
 			})
 			partNumbersPrint = append(partNumbersPrint, *part.PartNumber)
 		}
@@ -146,6 +146,12 @@ func checkMultipartUploadId(tofileInfo FileInfo, multipartUploadsList []*s3.Mult
 		}
 	}
 
+	// 源文件在这个 Multipart Upload 发起之后被修改过，已上传的分片不能复用，重新开始传
+	if !tofileInfo.ModTime.IsZero() && latestUpload.Initiated != nil && tofileInfo.ModTime.After(*latestUpload.Initiated) {
+		log.Printf("   Source modified after multipart upload %s initiated, start a new upload for s3://%s\n", aws.StringValue(latestUpload.UploadId), path.Join(tofileInfo.ToBucket, tofileInfo.ToKey))
+		return "", nil
+	}
+
 	return *latestUpload.UploadId, nil
 }
 
@@ -191,56 +197,89 @@ func getMultipartUploadList(svc *s3.S3, bucket string, prefix string) ([]*s3.Mul
 
 func getS3ObjectList(b BInfo) ([]*s3.Object, error) {
 	log.Printf("Listing s3://%s\n", path.Join(b.bucket, b.prefix))
-	var s3Objects []*s3.Object
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	var sem = semaphore.NewWeighted(int64(cfg.NumWorkers * 4))
+	l := &concurrentLister{
+		svc:          b.svc,
+		bucket:       b.bucket,
+		requestPayer: b.requestPayer,
+		sem:          semaphore.NewWeighted(int64(cfg.NumWorkers * 4)),
+	}
+	l.list(b.prefix)
+	l.wg.Wait()
+	if l.err != nil {
+		log.Printf("Failed to list s3://%s, err: %v\n", path.Join(b.bucket, b.prefix), l.err)
+		return nil, l.err
+	}
+	log.Printf("There are %d objects in s3://%s\n", len(l.objects), path.Join(b.bucket, b.prefix))
 
-	concurrencyListObjects(b.svc, b.bucket, b.prefix, sem, &s3Objects, &mu, &wg)
-	wg.Wait()
-	log.Printf("There are %d objects already in s3://%s\n", len(s3Objects), path.Join(b.bucket, b.prefix))
-
-	return s3Objects, nil
+	return l.objects, nil
 }
 
-func concurrencyListObjects(svc *s3.S3, bucket, prefix string, sem *semaphore.Weighted,
-	s3Objects *[]*s3.Object, mu *sync.Mutex, wg *sync.WaitGroup) {
+// concurrentLister 按 "/" 分隔的目录层级递归并发 List，任何一个 List 请求失败都会作为整体失败返回
+type concurrentLister struct {
+	svc          *s3.S3
+	bucket       string
+	requestPayer bool
+	sem          *semaphore.Weighted
+	wg           sync.WaitGroup
+	mu           sync.Mutex
+	objects      []*s3.Object
+	err          error
+}
+
+func (l *concurrentLister) list(prefix string) {
 	params := &s3.ListObjectsV2Input{
-		Bucket:    aws.String(bucket),
+		Bucket:    aws.String(l.bucket),
 		Prefix:    aws.String(prefix),
 		Delimiter: aws.String("/"),
 	}
+	if l.requestPayer {
+		params.RequestPayer = aws.String("requester")
+	}
 
-	err := svc.ListObjectsV2Pages(params,
+	err := l.svc.ListObjectsV2Pages(params,
 		func(page *s3.ListObjectsV2Output, lastPage bool) bool {
-			mu.Lock()
-			*s3Objects = append(*s3Objects, page.Contents...)
-			mu.Unlock()
+			l.mu.Lock()
+			l.objects = append(l.objects, page.Contents...)
+			failed := l.err != nil
+			l.mu.Unlock()
+			if failed {
+				return false // 已有其他 List 请求失败，停止继续 List
+			}
 
 			for _, commonPrefix := range page.CommonPrefixes {
-				wg.Add(1)
+				l.wg.Add(1)
 				go func(p string) {
-					defer sem.Release(1)
-					defer wg.Done()
-					sem.Acquire(context.Background(), 1)                           // 要放go func里面，因为上级线程需要继续运行下去
-					concurrencyListObjects(svc, bucket, p, sem, s3Objects, mu, wg) //每个Prefix递归并发新线程
+					defer l.wg.Done()
+					l.sem.Acquire(context.Background(), 1) // 要放go func里面，因为上级线程需要继续运行下去
+					defer l.sem.Release(1)
+					l.list(p) //每个Prefix递归并发新线程
 				}(*commonPrefix.Prefix)
 			}
 			return !lastPage
 		})
 	if err != nil {
-		fmt.Printf("Error listing s3 objects: %v", err)
+		log.Printf("Error listing s3://%s, err: %v\n", path.Join(l.bucket, prefix), err)
+		l.mu.Lock()
+		if l.err == nil {
+			l.err = err
+		}
+		l.mu.Unlock()
 	}
 }
 
 func getMetadata(b BInfo, fileInfo *FileInfo) error {
 	log.Printf("-->Get metadata s3://%s\n", path.Join(fileInfo.FromBucket, fileInfo.FromKey))
-	headResp, err := b.svc.HeadObject(&s3.HeadObjectInput{
+	input := &s3.HeadObjectInput{
 		Bucket: aws.String(fileInfo.FromBucket),
 		Key:    aws.String(fileInfo.FromKey),
-	})
+	}
+	if b.requestPayer {
+		input.RequestPayer = aws.String("requester")
+	}
+	headResp, err := b.svc.HeadObject(input)
 	if err != nil {
-		log.Printf("failed to get object metadata, %v", err)
+		log.Printf("failed to get object metadata s3://%s, %v", path.Join(fileInfo.FromBucket, fileInfo.FromKey), err)
+		return err
 	}
 
 	fileInfo.Others = MetaStruct{

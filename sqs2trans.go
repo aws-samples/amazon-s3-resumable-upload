@@ -9,12 +9,12 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/aws/aws-sdk-go/service/sqs"
-	"golang.org/x/sync/semaphore"
 )
 
 type S3 struct {
@@ -46,37 +46,33 @@ func compareBucket(from, to BInfo, sqsSvc *sqs.SQS) error {
 	var wg sync.WaitGroup
 	var ignoreList []*string
 	var fromList, toList []*s3.Object
-	var err error
+	var fromErr, toErr error
 	var jobList []Message
 
-	wg.Add(3)
+	ignoreList = getIgnoreList()
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		ignoreList = getIgnoreList()
-		if err != nil {
-			log.Fatalln(err)
-		}
+		fromList, fromErr = getS3ObjectList(from)
 	}()
 	go func() {
 		defer wg.Done()
-		fromList, err = getS3ObjectList(from)
-		if err != nil {
-			log.Fatalln(err)
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		toList, err = getS3ObjectList(to)
-		if err != nil {
-			log.Fatalln(err)
-		}
+		toList, toErr = getS3ObjectList(to)
 	}()
 	wg.Wait()
+	// List 不完整会导致任务列表遗漏对象，必须整体失败
+	if fromErr != nil {
+		return fmt.Errorf("failed to list source: %w", fromErr)
+	}
+	if toErr != nil {
+		return fmt.Errorf("failed to list target: %w", toErr)
+	}
 	// Compare each objects's name and size, pick up the delta
 	jobList, sizeCount = compareS3Objects(fromList, toList, ignoreList, from, to)
 	objectCount = int64(len(jobList))
 
 	// sqsSvc 如果nil就是不发SQS，只统计和写log
+	var sendErr, writeErr error
 	if sqsSvc != nil {
 		log.Printf("Found %d jobs to send SQS\n", objectCount)
 		wg.Add(1)
@@ -84,9 +80,9 @@ func compareBucket(from, to BInfo, sqsSvc *sqs.SQS) error {
 			// Send SQS Message in batch
 			defer wg.Done()
 			log.Printf("Uploading jobs to SQS queue: %s\n", cfg.SQSUrl)
-			err = sendSQS(jobList, sqsSvc)
-			if err != nil {
-				log.Println("Failed to send SQS messages", err)
+			sendErr = sendSQS(jobList, sqsSvc)
+			if sendErr != nil {
+				log.Println("Failed to send SQS messages", sendErr)
 			}
 		}()
 	}
@@ -98,14 +94,17 @@ func compareBucket(from, to BInfo, sqsSvc *sqs.SQS) error {
 			// Write Messages to file
 			defer wg.Done()
 			log.Println("Writing SQS messages to file", cfg.JobListPath)
-			err = writeJobListFile(jobList, cfg.JobListPath)
-			if err != nil {
-				log.Println("Failed to write SQS messages to file", err)
+			writeErr = writeJobListFile(jobList, cfg.JobListPath)
+			if writeErr != nil {
+				log.Println("Failed to write SQS messages to file", writeErr)
 			}
 		}()
 	}
 	wg.Wait()
-	return nil
+	if sendErr != nil {
+		return sendErr
+	}
+	return writeErr
 }
 
 // Compare S3 Objects, return delta list
@@ -116,6 +115,12 @@ func compareS3Objects(fromList, toList []*s3.Object, ignoreList []*string, from,
 	toMap := make(map[string]*s3.Object)
 
 	for _, obj := range fromList {
+		if strings.HasSuffix(*obj.Key, "/") {
+			continue // 目录占位对象
+		}
+		if _, ok := relKey(*obj.Key, from.prefix); !ok {
+			continue // 例如 prefix 为 data 时的 data2/xxx，不属于该目录
+		}
 		if !isIgnored(*obj.Key, ignoreList) {
 			fromMap[*obj.Key] = obj
 		}
@@ -127,7 +132,8 @@ func compareS3Objects(fromList, toList []*s3.Object, ignoreList []*string, from,
 	// 只生成在From有而To没有的或Size不同的
 	for key, fromObj := range fromMap {
 		// 根据源和目标的 prefix 创建目标 key
-		toKey := path.Join(to.prefix, strings.TrimPrefix(key, from.prefix))
+		rel, _ := relKey(key, from.prefix)
+		toKey := targetKey(to.prefix, rel)
 
 		toObj, ok := toMap[toKey]
 		if !ok || *toObj.Size != *fromObj.Size {
@@ -148,7 +154,7 @@ func compareS3Objects(fromList, toList []*s3.Object, ignoreList []*string, from,
 							Key  string
 							Size int64
 						}{
-							Key:  key,
+							Key:  encodeEventKey(key), // 与 S3 事件通知一致，Key 采用 URL 编码，消费端统一解码
 							Size: *fromObj.Size,
 						},
 					},
@@ -160,6 +166,11 @@ func compareS3Objects(fromList, toList []*s3.Object, ignoreList []*string, from,
 		}
 	}
 	return delta, listSizeCount
+}
+
+// encodeEventKey 按 S3 事件通知的格式对 key 做 URL 编码（空格为 +），保留 "/" 便于阅读
+func encodeEventKey(key string) string {
+	return strings.ReplaceAll(url.QueryEscape(key), "%2F", "/")
 }
 
 // Send SQS Message in batch with concurrency goroutines
@@ -205,8 +216,53 @@ func sendSQS(jobList []Message, sqsSvc *sqs.SQS) error {
 
 	close(jobs) // close the jobs channel
 	wg.Wait()
+	if n := atomic.LoadInt64(&sqsSendFailed); n > 0 {
+		return fmt.Errorf("%d messages failed to send to SQS queue %s, see log or joblist file", n, cfg.SQSUrl)
+	}
 	log.Printf("Complete upload job to queue: %s\n", cfg.SQSUrl)
 	return nil
+}
+
+var sqsSendFailed int64
+
+// sendSQSBatchWithRetries 发送一批消息，对整体失败和部分失败的条目进行重试，返回最终发送成功的条目
+func sendSQSBatchWithRetries(id int, job []*sqs.SendMessageBatchRequestEntry, sqsSvc *sqs.SQS) []*sqs.SendMessageBatchRequestEntry {
+	pending := job
+	var sent []*sqs.SendMessageBatchRequestEntry
+	for attempt := 0; attempt <= cfg.MaxRetries && len(pending) > 0; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(cfg.RetryDelay) * time.Second)
+		}
+		resp, err := sqsSvc.SendMessageBatch(&sqs.SendMessageBatchInput{
+			QueueUrl: aws.String(cfg.SQSUrl),
+			Entries:  pending,
+		})
+		if err != nil {
+			log.Printf("Worker %d: Failed to send sqs message batch, attempt %d: %v\n", id, attempt+1, err)
+			continue
+		}
+		failedIds := make(map[string]bool)
+		for _, f := range resp.Failed {
+			failedIds[aws.StringValue(f.Id)] = true
+			log.Printf("Worker %d: SQS entry %s failed: %s %s\n", id, aws.StringValue(f.Id), aws.StringValue(f.Code), aws.StringValue(f.Message))
+		}
+		var retry []*sqs.SendMessageBatchRequestEntry
+		for _, e := range pending {
+			if failedIds[aws.StringValue(e.Id)] {
+				retry = append(retry, e)
+			} else {
+				sent = append(sent, e)
+			}
+		}
+		pending = retry
+	}
+	if len(pending) > 0 {
+		atomic.AddInt64(&sqsSendFailed, int64(len(pending)))
+		for _, e := range pending {
+			log.Printf("Worker %d: Give up sending SQS message: %s\n", id, aws.StringValue(e.MessageBody))
+		}
+	}
+	return sent
 }
 
 func sendSQSWorker(id int, jobs <-chan []*sqs.SendMessageBatchRequestEntry, wg *sync.WaitGroup, sqsSvc *sqs.SQS) {
@@ -222,27 +278,22 @@ func sendSQSWorker(id int, jobs <-chan []*sqs.SendMessageBatchRequestEntry, wg *
 		logPath = fmt.Sprintf("%s-%s-sqs-sent-%d.log", cfg.SQSSentLogName, dateTimePrefix, id)
 		file, err = os.Create(logPath)
 		if err != nil {
+			// 日志文件只是备份，创建失败也要继续发送，否则 jobs channel 无人消费会卡住
 			log.Printf("Failed to create SQS sent log file: %v\n", err)
-			return
+			file = nil
+		} else {
+			defer file.Close()
 		}
-		defer file.Close()
 	}
 
 	for job := range jobs {
 
 		// Send Message to SQS
-		_, err := sqsSvc.SendMessageBatch(&sqs.SendMessageBatchInput{
-			QueueUrl: aws.String(cfg.SQSUrl),
-			Entries:  job,
-		})
-		if err != nil {
-			log.Printf("Worker %d: Failed to send sqs message: %v; JobList: %v\n", id, err, job)
-			continue
-		}
+		sent := sendSQSBatchWithRetries(id, job, sqsSvc)
 
 		// Write SQS sent log to file for backup
-		if cfg.SQSSentLogName != "" {
-			for _, entry := range job {
+		if file != nil {
+			for _, entry := range sent {
 				var messageBody map[string]interface{}
 				err := json.Unmarshal([]byte(*entry.MessageBody), &messageBody)
 				if err != nil {
@@ -263,7 +314,7 @@ func sendSQSWorker(id int, jobs <-chan []*sqs.SendMessageBatchRequestEntry, wg *
 		}
 	}
 	log.Printf("Worker %d: Complete upload job to queue\n", id)
-	if cfg.SQSSentLogName != "" {
+	if file != nil {
 		log.Printf("Worker %d: Complete write SQS sent log to file: %s\n", id, logPath)
 	}
 }
@@ -304,108 +355,190 @@ func writeJobListFile(jobList []Message, path string) error {
 }
 
 func consumeSQS(sqsSvc *sqs.SQS) error {
-	var wgsqs sync.WaitGroup                                // 用于等待所有worker完成(适配s3tos3Action)
-	semFile := semaphore.NewWeighted(int64(cfg.NumWorkers)) // 并发量为NumWorkers的信号量(适配s3tos3Action)
+	var wgsqs sync.WaitGroup // 用于等待所有worker完成
 	ignoreList := getIgnoreList()
 	for i := 0; i < cfg.NumWorkers; i++ {
 		wgsqs.Add(1)
-		go getSQSWorker(i, semFile, &wgsqs, sqsSvc, ignoreList)
+		go getSQSWorker(i, &wgsqs, sqsSvc, ignoreList)
 	}
 	wgsqs.Wait()
 	return nil
 }
 
-func getSQSWorker(i int, semFile *semaphore.Weighted, wgsqs *sync.WaitGroup, sqsSvc *sqs.SQS, ignoreList []*string) {
+const (
+	sqsVisibilityTimeout   = 300 // 处理消息期间的可见性超时（秒）
+	sqsVisibilityHeartbeat = 120 // 每隔多少秒延长一次可见性超时
+)
+
+// visibilityKeeper 在消息处理期间定期延长可见性超时，避免大文件传输时间过长导致消息被其他节点重复消费
+type visibilityKeeper struct {
+	mu      sync.Mutex
+	pending map[string]*sqs.Message // key: MessageId
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+func startVisibilityKeeper(workerId int, sqsSvc *sqs.SQS, messages []*sqs.Message) *visibilityKeeper {
+	k := &visibilityKeeper{
+		pending: make(map[string]*sqs.Message),
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	for _, m := range messages {
+		k.pending[aws.StringValue(m.MessageId)] = m
+	}
+	go func() {
+		defer close(k.done)
+		ticker := time.NewTicker(sqsVisibilityHeartbeat * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-k.stop:
+				return
+			case <-ticker.C:
+				k.mu.Lock()
+				var entries []*sqs.ChangeMessageVisibilityBatchRequestEntry
+				for id, m := range k.pending {
+					entries = append(entries, &sqs.ChangeMessageVisibilityBatchRequestEntry{
+						Id:                aws.String(id),
+						ReceiptHandle:     m.ReceiptHandle,
+						VisibilityTimeout: aws.Int64(sqsVisibilityTimeout),
+					})
+				}
+				k.mu.Unlock()
+				if len(entries) == 0 {
+					continue
+				}
+				resp, err := sqsSvc.ChangeMessageVisibilityBatch(&sqs.ChangeMessageVisibilityBatchInput{
+					QueueUrl: aws.String(cfg.SQSUrl),
+					Entries:  entries,
+				})
+				if err != nil {
+					log.Printf("Worker %d: Failed to extend SQS message visibility: %v\n", workerId, err)
+				} else if len(resp.Failed) > 0 {
+					log.Printf("Worker %d: Failed to extend visibility of %d SQS messages\n", workerId, len(resp.Failed))
+				}
+			}
+		}
+	}()
+	return k
+}
+
+func (k *visibilityKeeper) finish(m *sqs.Message) {
+	k.mu.Lock()
+	delete(k.pending, aws.StringValue(m.MessageId))
+	k.mu.Unlock()
+}
+
+func (k *visibilityKeeper) close() {
+	close(k.stop)
+	<-k.done
+}
+
+func getSQSWorker(i int, wgsqs *sync.WaitGroup, sqsSvc *sqs.SQS, ignoreList []*string) {
 	defer wgsqs.Done()
 	sqsBatch := aws.Int64(10)
-	var wg sync.WaitGroup
 
 	for {
 		resp, err := sqsSvc.ReceiveMessage(&sqs.ReceiveMessageInput{
 			QueueUrl:            &cfg.SQSUrl,
 			MaxNumberOfMessages: sqsBatch,
+			VisibilityTimeout:   aws.Int64(sqsVisibilityTimeout),
+			WaitTimeSeconds:     aws.Int64(20), // 长轮询，减少空请求
 		})
 		if err != nil {
-			log.Printf("Worker %d: Failed to get SQS. Wait for 5 seconds. ERR: %v\n", i, err)
+			log.Printf("Worker %d: Failed to get SQS. Wait for %d seconds. ERR: %v\n", i, cfg.RetryDelay, err)
 			time.Sleep(time.Duration(cfg.RetryDelay) * time.Second)
 			continue
 		}
 
 		if len(resp.Messages) == 0 {
 			log.Printf("Worker %d: No message in queue available, wait...", i)
-			time.Sleep(60 * time.Second)
 			continue
 		}
 		log.Printf("Worker %d: Received %d messages\n", i, len(resp.Messages))
+		keeper := startVisibilityKeeper(i, sqsSvc, resp.Messages)
 		// 对Batch Message中的每个Record进行处理
 		for _, message := range resp.Messages {
-			var msg Message
-			var transferErr error
-			transferErr = json.Unmarshal([]byte(*message.Body), &msg)
-			if transferErr != nil {
-				log.Printf("Worker %d: Failed to parse SQS message. ERR: %v\n", i, err)
-				continue
-			}
-
-			for _, record := range msg.Records {
-				// 根据源和目标的 prefix 创建目标 key
-				// Decode the key from URL format 避免中间出现 + 号的情况
-				var decodedKey string
-				decodedKey, transferErr = url.QueryUnescape(record.S3.Object.Key)
-				if transferErr != nil {
-					log.Printf("Failed to decode key: %v. ERR: %v\n", record.S3.Object.Key, err)
-					continue // TODO: 这里跳出去之后会跑到SQS Del去了
-				}
-
-				// ignore list
-				if isIgnored(decodedKey, ignoreList) {
-					log.Printf("Skipping ignored key in ignoreList %s\n", decodedKey)
-					continue
-				}
-
-				toKey := path.Join(to.prefix, strings.TrimPrefix(decodedKey, from.prefix))
-				fileInfo := FileInfo{
-					FromKey:    decodedKey,
-					FromBucket: record.S3.Bucket.Name,
-					Size:       record.S3.Object.Size,
-					ToBucket:   to.bucket,
-					ToKey:      toKey,
-				}
-
-				// Transfer object
-				if strings.HasPrefix(record.EventName, "ObjectCreated:") {
-					targetObjectList := make([]*s3.Object, 0) // 按照SQS消息来传输，将忽略targetObjectList
-					multipartUploadsList := make([]*s3.MultipartUpload, 0)
-					if fileInfo.Size >= cfg.ResumableThreshold {
-						multipartUploadsList, _ = getMultipartUploadList(to.svc, fileInfo.ToBucket, fileInfo.ToKey) // 查当前key是否有未完成的Multipart Upload
-					}
-					transferErr = s3tos3Action(from, to, fileInfo, semFile, &wg, multipartUploadsList, targetObjectList)
-					wg.Wait()
-					if transferErr != nil {
-						log.Printf("Worker %d: Failed to transfer object: %v\n", i, err)
-						continue // TODO: 这里跳出去之后会跑到SQS Del去了
-					}
-				}
-				// Delete object
-				if strings.HasPrefix(record.EventName, "ObjectRemoved:") {
-					transferErr = delObjcet(to.svc, fileInfo.ToBucket, fileInfo.ToKey)
-				}
-			}
-
-			// Skip processing for "s3:TestEvent"
-			if msg.Event == "s3:TestEvent" {
-				fmt.Println("Skipping Test Event")
-			}
-			// Delete SQS message
-			if transferErr == nil {
-				err = delSQS(message, sqsSvc)
-				if err != nil {
+			msgErr := processSQSMessage(i, message, ignoreList)
+			// 消息中所有 Record 都成功才删除消息；失败的消息在可见性超时后会被重新消费
+			if msgErr == nil {
+				if err := delSQS(message, sqsSvc); err != nil {
 					log.Printf("Worker %d: Failed to delete SQS message: %v\n", i, err)
-					continue
 				}
+			} else {
+				markFailed()
+				log.Printf("Worker %d: Message %s will be retried later, ERR: %v\n", i, aws.StringValue(message.MessageId), msgErr)
+			}
+			keeper.finish(message)
+		}
+		keeper.close()
+	}
+}
+
+// processSQSMessage 处理一条 SQS 消息中的所有 Record，任何一个 Record 失败都返回错误
+func processSQSMessage(i int, message *sqs.Message, ignoreList []*string) error {
+	var msg Message
+	if err := json.Unmarshal([]byte(*message.Body), &msg); err != nil {
+		log.Printf("Worker %d: Failed to parse SQS message. ERR: %v\n", i, err)
+		return err
+	}
+	// Skip processing for "s3:TestEvent"
+	if msg.Event == "s3:TestEvent" {
+		log.Printf("Worker %d: Skipping Test Event\n", i)
+		return nil
+	}
+
+	var firstErr error
+	for _, record := range msg.Records {
+		// Decode the key from URL format 避免中间出现 + 号的情况
+		decodedKey, err := url.QueryUnescape(record.S3.Object.Key)
+		if err != nil {
+			log.Printf("Worker %d: Failed to decode key: %v. ERR: %v\n", i, record.S3.Object.Key, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+
+		// ignore list
+		if isIgnored(decodedKey, ignoreList) {
+			log.Printf("Skipping ignored key in ignoreList %s\n", decodedKey)
+			continue
+		}
+
+		// 根据源和目标的 prefix 创建目标 key；不在源 prefix 下的 key 保留完整路径
+		rel, ok := relKey(decodedKey, from.prefix)
+		if !ok {
+			rel = decodedKey
+		}
+		fileInfo := FileInfo{
+			FromKey:    decodedKey,
+			FromBucket: record.S3.Bucket.Name,
+			Size:       record.S3.Object.Size,
+			ToBucket:   to.bucket,
+			ToKey:      targetKey(to.prefix, rel),
+		}
+
+		switch {
+		case strings.HasPrefix(record.EventName, "ObjectCreated:"):
+			targetObjectList := make([]*s3.Object, 0) // 按照SQS消息来传输，将忽略targetObjectList
+			multipartUploadsList := make([]*s3.MultipartUpload, 0)
+			if fileInfo.Size >= cfg.ResumableThreshold {
+				multipartUploadsList, _ = getMultipartUploadList(to.svc, fileInfo.ToBucket, fileInfo.ToKey) // 查当前key是否有未完成的Multipart Upload
+			}
+			err = s3tos3Object(from, to, fileInfo, multipartUploadsList, targetObjectList)
+		case strings.HasPrefix(record.EventName, "ObjectRemoved:"):
+			err = delObjcet(to.svc, fileInfo.ToBucket, fileInfo.ToKey)
+		}
+		if err != nil {
+			log.Printf("Worker %d: Failed to process s3://%s, ERR: %v\n", i, path.Join(fileInfo.FromBucket, fileInfo.FromKey), err)
+			if firstErr == nil {
+				firstErr = err
 			}
 		}
 	}
+	return firstErr
 }
 
 func delSQS(message *sqs.Message, sqsSvc *sqs.SQS) error {

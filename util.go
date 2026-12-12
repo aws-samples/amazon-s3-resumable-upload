@@ -7,7 +7,10 @@ import (
 	"log"
 	"math"
 	"os"
+	"path"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,6 +29,15 @@ func split(fileInfo FileInfo, chunkSize int64) (indexList []int64, actualChunkSi
 		partNumber += 1
 	}
 	return indexList, chunkSize
+}
+
+// partSize 返回第 i 个分片（从0开始）的实际大小
+func partSize(indexList []int64, i int, chunkSize, fileSize int64) int64 {
+	offset := indexList[i]
+	if offset+chunkSize > fileSize {
+		return fileSize - offset
+	}
+	return chunkSize
 }
 
 func withRetries(fn RetryFunc) error {
@@ -63,34 +75,67 @@ func ByteCountSI(b int64) string {
 	return fmt.Sprintf("%.1f%cBytes", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
+// relKey 计算源对象 key 相对于源 prefix 的相对路径。
+// prefix 按目录边界匹配：prefix "data" 匹配 "data"（单个对象）和 "data/..."，不匹配 "data2/..."。
+// 单个对象（key == prefix）时返回对象的文件名。ok=false 表示 key 不在 prefix 之下。
+func relKey(key, prefix string) (rel string, ok bool) {
+	if prefix == "" {
+		return key, true
+	}
+	if key == prefix {
+		return path.Base(key), true
+	}
+	if strings.HasPrefix(key, prefix+"/") {
+		return strings.TrimPrefix(key, prefix+"/"), true
+	}
+	return "", false
+}
+
+// targetKey 根据目的 prefix 和相对路径生成目的 key
+func targetKey(toPrefix, rel string) string {
+	return strings.TrimPrefix(path.Join(toPrefix, rel), "/")
+}
+
+// safeLocalPath 把相对路径拼接到本地根目录下，并确保结果不会跳出根目录（防止 key 中的 "../" 造成路径穿越）
+func safeLocalPath(root, rel string) (string, error) {
+	localPath := filepath.Join(root, filepath.FromSlash(rel))
+	r, err := filepath.Rel(filepath.Clean(root), localPath)
+	if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("unsafe local path for %q, it escapes the target directory %q", rel, root)
+	}
+	return localPath, nil
+}
+
 func getIgnoreList() []*string {
 	log.Printf("Checking ignore files list in %s\n", cfg.IgnoreListPath)
 	ignoreList := []*string{}
+	if cfg.IgnoreListPath == "" {
+		return ignoreList
+	}
 
-	_, err := os.Stat(cfg.IgnoreListPath)
+	file, err := os.Open(cfg.IgnoreListPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			log.Printf("No ignore list in path %s\n", cfg.IgnoreListPath)
 		} else {
 			log.Println(err)
 		}
-	} else {
-		file, err := os.Open(cfg.IgnoreListPath)
-		if err != nil {
-			log.Println(err)
-		}
-		defer file.Close()
-
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() {
-			prefix := strings.TrimPrefix(scanner.Text(), "/")
-			ignoreList = append(ignoreList, &prefix)
-		}
-		if err := scanner.Err(); err != nil {
-			log.Println(err)
-		}
-		log.Printf("Found ignore files list with prefix Length: %d, in %s", len(ignoreList), cfg.IgnoreListPath)
+		return ignoreList
 	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		prefix := strings.TrimPrefix(strings.TrimSpace(scanner.Text()), "/")
+		if prefix == "" {
+			continue // 空行会匹配所有对象，必须跳过
+		}
+		ignoreList = append(ignoreList, &prefix)
+	}
+	if err := scanner.Err(); err != nil {
+		log.Println(err)
+	}
+	log.Printf("Found ignore files list with prefix Length: %d, in %s", len(ignoreList), cfg.IgnoreListPath)
 	return ignoreList
 }
 
@@ -103,117 +148,88 @@ func isIgnored(key string, ignoreList []*string) bool {
 	return false
 }
 
+// 断点续传下载状态记录库。整个进程共用一个连接，避免并发写 SQLite 出现 database is locked
+var (
+	dbOnce sync.Once
+	dbConn *sql.DB
+	dbErr  error
+)
+
 func getDatabase() (*sql.DB, error) {
-	var database *sql.DB
-	var err error
-	err = withRetries(func() error {
-		database, err = sql.Open("sqlite3", cfg.DBPath)
-		if err != nil {
-			fmt.Println("Failed to connect to sqlite3", err)
-			return err
+	dbOnce.Do(func() {
+		dbConn, dbErr = sql.Open("sqlite3", "file:"+cfg.DBPath+"?_busy_timeout=10000")
+		if dbErr != nil {
+			return
 		}
-		statement, err := database.Prepare("CREATE TABLE IF NOT EXISTS download (ID TEXT PRIMARY KEY, key TEXT, bucket TEXT, part INT)")
-		if err != nil {
-			fmt.Println("Failed to prepare getDatabase statement: ", err)
-			return err
-		}
-		_, err = statement.Exec()
-		if err != nil {
-			return err
-		}
-		return nil
+		dbConn.SetMaxOpenConns(1)
+		// download_v2 记录对象的 size、etag 和分片大小，源对象变化或分片大小变化时不会复用旧分片
+		_, dbErr = dbConn.Exec("CREATE TABLE IF NOT EXISTS download_v2 (ID TEXT PRIMARY KEY, key TEXT, bucket TEXT, size INT, etag TEXT, chunk INT, part INT)")
 	})
-	if err != nil {
-		return nil, err
-	}
-	return database, nil
+	return dbConn, dbErr
 }
 
-func recordDownloadPart(partInfo PartInfo) {
+func recordDownloadPart(fileInfo FileInfo, chunkSize, partNumber int64) error {
 	err := withRetries(func() error {
 		database, err := getDatabase()
 		if err != nil {
-			fmt.Println("Failed to get sqlite3 database", err)
 			return err
 		}
-		defer database.Close()
-		uuid, err := uuid.NewRandom()
+		id, err := uuid.NewRandom()
 		if err != nil {
 			return err
 		}
-		statement, err := database.Prepare("INSERT INTO download (ID, key, bucket, part) VALUES (?, ?, ?, ?)")
-		if err != nil {
-			fmt.Println("Failed to prepare recordDownloadPart statement: ", err)
-			return err
-		}
-		_, execErr := statement.Exec(uuid, partInfo.FromKey, partInfo.FromBucket, partInfo.PartNumber)
-		if execErr != nil {
-			fmt.Println("Failed to execute recordDownloadPart statement: ", execErr, ". Retrying...")
-		}
-		return execErr
+		_, err = database.Exec("INSERT INTO download_v2 (ID, key, bucket, size, etag, chunk, part) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			id.String(), fileInfo.FromKey, fileInfo.FromBucket, fileInfo.Size, fileInfo.ETag, chunkSize, partNumber)
+		return err
 	})
 	if err != nil {
-		fmt.Println("Failed to execute recordDownloadPart statement after retries: ", err)
-		return
+		log.Println("Failed to record download part after retries: ", err)
 	}
+	return err
 }
 
-func getDownloadedParts(fileInfo FileInfo) ([]int, error) {
+func getDownloadedParts(fileInfo FileInfo, chunkSize int64) ([]int, error) {
 	var partnumberList []int
 	err := withRetries(func() error {
 		database, err := getDatabase()
 		if err != nil {
-			fmt.Println("Failed to get sqlite3 database", err)
 			return err
 		}
-		defer database.Close()
 		partnumberList = []int{}
-		rows, err := database.Query("SELECT part FROM download WHERE key = ? AND bucket = ? ORDER BY part ASC", fileInfo.FromKey, fileInfo.FromBucket)
+		rows, err := database.Query("SELECT part FROM download_v2 WHERE key = ? AND bucket = ? AND size = ? AND etag = ? AND chunk = ? ORDER BY part ASC",
+			fileInfo.FromKey, fileInfo.FromBucket, fileInfo.Size, fileInfo.ETag, chunkSize)
 		if err != nil {
-			fmt.Println("Failed to prepare getDownloadedParts statement: ", err)
 			return err
 		}
 		defer rows.Close()
 		var part int
 		for rows.Next() {
-			err := rows.Scan(&part)
-			if err != nil {
-				fmt.Println("Failed to scan row: ", err)
+			if err := rows.Scan(&part); err != nil {
 				return err
 			}
 			partnumberList = append(partnumberList, part)
 		}
-		if err = rows.Err(); err != nil {
-			fmt.Println("Rows iteration error: ", err)
-			return err
-		}
-		return nil
+		return rows.Err()
 	})
 	if err != nil {
+		log.Println("Failed to get downloaded parts: ", err)
 		return nil, err
 	}
 	return partnumberList, nil
 }
 
+// deleteDownloadParts 删除该对象的所有分片记录（包括旧版本对象的记录）
 func deleteDownloadParts(fileInfo FileInfo) error {
 	err := withRetries(func() error {
 		database, err := getDatabase()
 		if err != nil {
-			fmt.Println("Failed to get sqlite3 database: ", err)
 			return err
 		}
-		defer database.Close()
-		statement, err := database.Prepare("DELETE FROM download WHERE key = ? AND bucket = ?")
-		if err != nil {
-			fmt.Println("Failed to prepare deleteDownloadParts statement: ", err)
-			return err
-		}
-		_, err = statement.Exec(fileInfo.FromKey, fileInfo.FromBucket)
-		if err != nil {
-			fmt.Println("Failed to execute deleteDownloadParts statement: ", err)
-			return err
-		}
-		return nil
+		_, err = database.Exec("DELETE FROM download_v2 WHERE key = ? AND bucket = ?", fileInfo.FromKey, fileInfo.FromBucket)
+		return err
 	})
+	if err != nil {
+		log.Println("Failed to delete download part records: ", err)
+	}
 	return err
 }
